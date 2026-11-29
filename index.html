@@ -108,26 +108,200 @@ function limpiarParticulas(P) {
 }
 
 // ---------- Diseno con palabras: "Rompe el limite, deja la marca" ----------
+// Entrada: una brocha pinta las letras sobre un parche de tela que tapa el
+// estampado real de la playera; el revelado es por recorte (clipping),
+// no por opacidad.
+
+// Ventanas de pintado de cada palabra (PUSH, YOUR, LIMITS) dentro del ciclo
+const PINTA_INI = [0.30, 1.05, 1.80];
+const PINTA_DUR = 0.65;
+
+function fraccionPintada(i, c) {
+  return clamp01((c - PINTA_INI[i]) / PINTA_DUR);
+}
+
+// Textura del parche de tela: color hueso de la playera (#f4f1ea) con grano
+// sutil y bordes desvanecidos para fundirse con la tela, no una calcomania
+// dura. La opacidad llega a 1 antes del borde de las letras, asi que el
+// estampado real queda totalmente cubierto.
+function crearTexturaParche() {
+  const N = 256;
+  const cv = document.createElement('canvas');
+  cv.width = N; cv.height = N;
+  const ctx = cv.getContext('2d');
+  const img = ctx.createImageData(N, N);
+  const pluma = 0.075; // fraccion de cada lado donde la opacidad cae a 0
+  for (let y = 0; y < N; y++) {
+    for (let x = 0; x < N; x++) {
+      const fx = Math.min(x, N - 1 - x) / (N * pluma);
+      const fy = Math.min(y, N - 1 - y) / (N * pluma);
+      const a = suave(fx) * suave(fy);
+      const ruido = (Math.random() - 0.5) * 7; // grano sutil de tela
+      const k = (y * N + x) * 4;
+      img.data[k] = 244 + ruido;
+      img.data[k + 1] = 241 + ruido;
+      img.data[k + 2] = 234 + ruido;
+      img.data[k + 3] = Math.round(255 * a);
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+// El parche cubre las tres palabras con margen (~9% por lado); va pegado al
+// target (z 0.001), debajo de las letras pintadas, la brocha y el marco.
+function crearParche(d) {
+  let arriba = -Infinity, abajo = Infinity;
+  for (const p of d.palabras) {
+    arriba = Math.max(arriba, p.y + p.h / 2);
+    abajo = Math.min(abajo, p.y - p.h / 2);
+  }
+  const margenX = 0.09;
+  const margenY = (arriba - abajo) * 0.09;
+  const mesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(1 + margenX * 2, (arriba - abajo) + margenY * 2),
+    new THREE.MeshBasicMaterial({ map: crearTexturaParche(), transparent: true, depthWrite: false })
+  );
+  mesh.position.set(0, (arriba + abajo) / 2, 0.001);
+  return mesh;
+}
+
+// Banda de brillo para el barrido de "pintura fresca" al terminar una palabra
+function crearTexturaBrillo() {
+  const cv = document.createElement('canvas');
+  cv.width = 128; cv.height = 16;
+  const ctx = cv.getContext('2d');
+  const g = ctx.createLinearGradient(0, 0, 128, 0);
+  g.addColorStop(0, 'rgba(255,255,255,0)');
+  g.addColorStop(0.5, 'rgba(255,255,255,0.9)');
+  g.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 128, 16);
+  return new THREE.CanvasTexture(cv);
+}
+
+// ---------- La brocha que pinta las letras ----------
+// Brocha plana construida con formas: cerdas trapezoidales con la punta
+// cargada de pintura negra, virola metalica y mango de madera redondeado.
+// El origen del grupo es la punta de la brocha; mide ~0.42 de alto total.
+function crearBrocha() {
+  const grupo = new THREE.Group();
+  const mats = [];
+  function pieza(geo, color, z) {
+    const mat = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide });
+    const m = new THREE.Mesh(geo, mat);
+    m.position.z = z;
+    grupo.add(m); mats.push(mat);
+    return m;
+  }
+  function forma(puntos) {
+    const s = new THREE.Shape();
+    s.moveTo(puntos[0][0], puntos[0][1]);
+    for (let i = 1; i < puntos.length; i++) s.lineTo(puntos[i][0], puntos[i][1]);
+    s.closePath();
+    return new THREE.ShapeGeometry(s);
+  }
+  // Cerdas
+  pieza(forma([[-0.017, 0], [0.017, 0], [0.031, 0.078], [-0.031, 0.078]]), 0x2e2a26, 0);
+  // Punta cargada de pintura negra
+  pieza(forma([[-0.017, 0], [0.017, 0], [0.0215, 0.030], [-0.0215, 0.030]]), 0x0b0b0b, 0.0012);
+  // Virola metalica
+  const virola = pieza(new THREE.PlaneGeometry(0.068, 0.036), 0xb9bec7, 0.0006);
+  virola.position.y = 0.096;
+  // Mango de madera con el extremo redondeado
+  const mango = new THREE.Shape();
+  const wM = 0.024;
+  mango.moveTo(-wM, 0.114);
+  mango.lineTo(wM, 0.114);
+  mango.lineTo(wM, 0.375);
+  mango.quadraticCurveTo(wM, 0.42, 0, 0.42);
+  mango.quadraticCurveTo(-wM, 0.42, -wM, 0.375);
+  mango.closePath();
+  pieza(new THREE.ShapeGeometry(mango), 0xb07a45, 0);
+  grupo.visible = false;
+  return { grupo, mats };
+}
+
+// ---------- Gotitas de pintura fresca (sistema chico, blending normal) ----------
+function crearGotitas(max) {
+  const pos = new Float32Array(max * 3);
+  const vel = new Float32Array(max * 3);
+  const vida = new Float32Array(max);
+  for (let i = 0; i < max; i++) pos[i * 3 + 1] = -999; // muertas: fuera de cuadro
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  const mat = new THREE.PointsMaterial({ size: 0.02, color: 0x111111, transparent: true, opacity: 0.9, depthWrite: false });
+  const points = new THREE.Points(geo, mat);
+  points.frustumCulled = false;
+  return { points, pos, vel, vida, max, cursor: 0, geo };
+}
+
+function emitirGota(G, x, y) {
+  const i = G.cursor;
+  G.cursor = (G.cursor + 1) % G.max;
+  G.pos[i * 3] = x; G.pos[i * 3 + 1] = y; G.pos[i * 3 + 2] = 0.025;
+  G.vel[i * 3] = (Math.random() - 0.5) * 0.10;
+  G.vel[i * 3 + 1] = -0.03 - Math.random() * 0.07;
+  G.vel[i * 3 + 2] = 0;
+  G.vida[i] = 0.28 + Math.random() * 0.15;
+}
+
+function actualizarGotitas(G, dt) {
+  for (let i = 0; i < G.max; i++) {
+    if (G.vida[i] <= 0) continue;
+    G.vida[i] -= dt;
+    if (G.vida[i] <= 0) { G.pos[i * 3 + 1] = -999; continue; }
+    G.vel[i * 3 + 1] -= 0.35 * dt; // caen sobre la tela
+    G.pos[i * 3] += G.vel[i * 3] * dt;
+    G.pos[i * 3 + 1] += G.vel[i * 3 + 1] * dt;
+    G.pos[i * 3 + 2] += G.vel[i * 3 + 2] * dt;
+  }
+  G.geo.attributes.position.needsUpdate = true;
+}
+
+function limpiarGotitas(G) {
+  G.vida.fill(0);
+  for (let i = 0; i < G.max; i++) G.pos[i * 3 + 1] = -999;
+  G.geo.attributes.position.needsUpdate = true;
+}
+
 function crearRompeLimites(anchor, d, loader) {
   const grupoLetras = new THREE.Group();
   anchor.group.add(grupoLetras);
 
-  const pops = [1.04, 1.07, 1.10]; // PUSH, YOUR, LIMITS: cada pop empuja mas
-  const palabras = d.palabras.map((p, i) => {
+  // Parche de tela sobre el estampado real: visible todo el ciclo
+  const parche = crearParche(d);
+  anchor.group.add(parche);
+
+  const texBrillo = crearTexturaBrillo();
+  const palabras = d.palabras.map((p) => {
     const tex = loader.load(p.src);
     tex.colorSpace = THREE.SRGBColorSpace;
+    // Plano de recorte por palabra: en espacio local del target con
+    // normal (-1,0,0); la constante es el borde ya pintado en x. Cada
+    // cuadro se transforma por la matriz del anchor (espacio mundial).
+    const planoLocal = new THREE.Plane(new THREE.Vector3(-1, 0, 0), -0.502);
+    const planoMundo = planoLocal.clone();
     const glow = new THREE.Mesh(
       new THREE.PlaneGeometry(1.05, p.h * 1.05),
-      new THREE.MeshBasicMaterial({ map: tex, transparent: true, color: VERDE, opacity: 0, depthWrite: false })
+      new THREE.MeshBasicMaterial({ map: tex, transparent: true, color: VERDE, opacity: 0, depthWrite: false, clippingPlanes: [planoMundo] })
     );
     glow.position.set(0, p.y, 0.002);
     const mesh = new THREE.Mesh(
       new THREE.PlaneGeometry(1, p.h),
-      new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false })
+      new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, clippingPlanes: [planoMundo] })
     );
     mesh.position.set(0, p.y, 0.006);
-    grupoLetras.add(glow); grupoLetras.add(mesh);
-    return { mesh, glow, pop: pops[i] || 1.10, inicio: 0.2 + i * 0.35, smX: 1, smY: 1, smRz: 0 };
+    // Banda de brillo de pintura fresca que barre la palabra al terminarla
+    const brillo = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.4, p.h),
+      new THREE.MeshBasicMaterial({ map: texBrillo, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false })
+    );
+    brillo.position.set(0, p.y, 0.009);
+    grupoLetras.add(glow); grupoLetras.add(mesh); grupoLetras.add(brillo);
+    return { mesh, glow, brillo, planoLocal, planoMundo, y: p.y, h: p.h, smX: 1, smY: 1, smRz: 0 };
   });
 
   // El marco de luz es "el limite": 4 barras en un rectangulo apenas
@@ -155,29 +329,101 @@ function crearRompeLimites(anchor, d, loader) {
   const particulas = crearParticulas(70);
   anchor.group.add(particulas.points);
 
+  const brocha = crearBrocha();
+  anchor.group.add(brocha.grupo);
+  const gotitas = crearGotitas(40);
+  anchor.group.add(gotitas.points);
+
   return {
     tipo: 'rompe', d, found: false, foundAt: 0, ciclo: -1, burst: false, emisAcum: 0, smGrupo: 1,
-    grupoLetras, palabras, marcoGrupo, matMarco, barras, particulas
+    anchorGrupo: anchor.group, grupoLetras, palabras, marcoGrupo, matMarco, barras, particulas,
+    parche, brocha, gotitas, gotAcum: 0
   };
 }
 
 function reiniciarRompe(v) {
-  v.ciclo = -1; v.burst = false; v.emisAcum = 0; v.smGrupo = 1;
+  v.ciclo = -1; v.burst = false; v.emisAcum = 0; v.smGrupo = 1; v.gotAcum = 0;
   v.grupoLetras.scale.set(1, 1, 1);
   for (const p of v.palabras) {
     p.mesh.scale.set(1, 1, 1); p.mesh.rotation.z = 0;
     p.glow.scale.set(1, 1, 1); p.glow.material.opacity = 0;
+    p.brillo.material.opacity = 0;
     p.smX = 1; p.smY = 1; p.smRz = 0;
+    // Letras ocultas otra vez: el recorte queda en el borde izquierdo
+    p.planoLocal.constant = -0.502;
+    p.planoMundo.copy(p.planoLocal).applyMatrix4(v.anchorGrupo.matrixWorld);
   }
+  v.brocha.grupo.visible = false;
+  for (const m of v.brocha.mats) m.opacity = 0;
+  limpiarGotitas(v.gotitas);
   v.marcoGrupo.position.set(0, 0, 0);
   for (const b of v.barras) { b.mesh.position.set(b.homeX, b.homeY, 0.004); b.mesh.rotation.z = 0; b.mesh.scale.set(1, 1, 1); }
   v.matMarco.opacity = 0;
   limpiarParticulas(v.particulas);
 }
 
+// La brocha: entra desde la izquierda, pinta palabra por palabra con la
+// punta pegada al borde del recorte, salta en arco entre palabras soltando
+// gotitas, y al final barre hacia la derecha y se desvanece.
+function actualizarBrocha(v, c, dt) {
+  actualizarGotitas(v.gotitas, dt);
+  const g = v.brocha.grupo;
+  if (c >= 2.7) { g.visible = false; return; }
+  g.visible = true;
+  let tipX = -0.5, tipY = v.palabras[0].y, op = 1, pintando = -1;
+
+  if (c < PINTA_INI[0]) {
+    // Entrada: se desliza hasta el borde izquierdo de PUSH
+    const p = suave(c / PINTA_INI[0]);
+    tipX = -0.78 + 0.28 * p;
+    op = clamp01(c / 0.25);
+  } else {
+    let fase = -1;
+    for (let i = 0; i < 3; i++) {
+      if (c >= PINTA_INI[i] && c <= PINTA_INI[i] + PINTA_DUR) { fase = i; break; }
+    }
+    if (fase >= 0) {
+      pintando = fase;
+      tipX = -0.5 + fraccionPintada(fase, c); // la punta ES el borde revelado
+      tipY = v.palabras[fase].y + Math.sin(c * 26) * 0.006; // vaiven al pintar
+    } else if (c < PINTA_INI[1]) {
+      // Salto en arco de PUSH a YOUR
+      const p = (c - (PINTA_INI[0] + PINTA_DUR)) / (PINTA_INI[1] - PINTA_INI[0] - PINTA_DUR);
+      tipX = 0.5 - p;
+      tipY = v.palabras[0].y + (v.palabras[1].y - v.palabras[0].y) * p + Math.sin(p * Math.PI) * 0.07;
+    } else if (c < PINTA_INI[2]) {
+      // Salto en arco de YOUR a LIMITS
+      const p = (c - (PINTA_INI[1] + PINTA_DUR)) / (PINTA_INI[2] - PINTA_INI[1] - PINTA_DUR);
+      tipX = 0.5 - p;
+      tipY = v.palabras[1].y + (v.palabras[2].y - v.palabras[1].y) * p + Math.sin(p * Math.PI) * 0.07;
+    } else {
+      // Salida: barre a la derecha y se desvanece
+      const p = clamp01((c - (PINTA_INI[2] + PINTA_DUR)) / 0.25);
+      tipX = 0.5 + p * 0.45;
+      tipY = v.palabras[2].y;
+      op = 1 - p;
+    }
+  }
+
+  g.position.set(tipX, tipY, 0.02);
+  // Inclinacion base de -30° con balanceo de ±6° mientras pinta
+  const balanceo = pintando >= 0 ? Math.sin(c * 18) * 0.105 : 0;
+  g.rotation.z = -0.52 + balanceo;
+  for (const m of v.brocha.mats) m.opacity = op;
+
+  // Gotitas de pintura fresca que salpican de la punta al pintar
+  if (pintando >= 0) {
+    v.gotAcum += dt * 16;
+    while (v.gotAcum >= 1) {
+      v.gotAcum -= 1;
+      emitirGota(v.gotitas, tipX + (Math.random() - 0.5) * 0.02, tipY - 0.01);
+    }
+  }
+}
+
 // Linea de tiempo en bucle de 8 s desde la deteccion:
-//   0.0-0.9  el limite aparece      1.4-2.2  presion
-//   0.2-1.4  secuencia de palabras  2.2-2.8  ruptura      2.8-8.0  libertad
+//   0.0-2.7  la brocha pinta (el marco entra 1.9-2.7)
+//   2.7-3.4  presion     3.4-4.0  ruptura     4.0-8.0  libertad
 function actualizarRompe(v, t, dt) {
   const trans = (performance.now() - v.foundAt) / 1000;
   const cicloIdx = Math.floor(trans / DUR_CICLO);
@@ -186,14 +432,14 @@ function actualizarRompe(v, t, dt) {
 
   // Escala del grupo de letras segun la fase
   let s;
-  if (c < 1.4) s = 1;
-  else if (c < 2.2) {
-    const p = (c - 1.4) / 0.8;
-    s = 1 + 0.05 * p + Math.sin((c - 1.4) * 22) * 0.008 * (0.4 + 0.6 * p); // empuja y crece
-  } else if (c < 2.8) {
-    s = 1.05 + 0.08 * easeOutBack((c - 2.2) / 0.6); // estalla a 1.13 con rebote
+  if (c < 2.7) s = 1;
+  else if (c < 3.4) {
+    const p = (c - 2.7) / 0.7;
+    s = 1 + 0.05 * p + Math.sin((c - 2.7) * 22) * 0.008 * (0.4 + 0.6 * p); // empuja y crece
+  } else if (c < 4.0) {
+    s = 1.05 + 0.08 * easeOutBack((c - 3.4) / 0.6); // estalla a 1.13 con rebote
   } else {
-    s = 1.07 + 0.06 * Math.exp(-(c - 2.8) * 2.5) + Math.sin(t * 1.7) * 0.01; // libre, respirando
+    s = 1.07 + 0.06 * Math.exp(-(c - 4.0) * 2.5) + Math.sin(t * 1.7) * 0.01; // libre, respirando
   }
   if (c > 7.4) s += (1 - s) * ((c - 7.4) / 0.6); // regreso suave para rearme del ciclo
   // Anti-jitter: la escala animada propia se acerca a su objetivo con un
@@ -201,17 +447,20 @@ function actualizarRompe(v, t, dt) {
   v.smGrupo += (s - v.smGrupo) * (1 - Math.exp(-dt * 10));
   v.grupoLetras.scale.set(v.smGrupo, v.smGrupo, 1);
 
-  // Palabras: encendido en secuencia y ondulacion liquida en libertad
+  const mw = v.anchorGrupo.matrixWorld;
+
+  // Palabras: la brocha las pinta (recorte); ya pintadas, en libertad
+  // ondulan y respiran con su aura. Sin encendidos en secuencia: la
+  // pintura reemplaza a los pops de antes.
   v.palabras.forEach((p, i) => {
-    let pop = 1, glowOp = 0;
-    const local = c - p.inicio;
-    if (local >= 0 && local <= 0.5) {
-      const pulso = Math.sin((local / 0.5) * Math.PI);
-      pop = 1 + (p.pop - 1) * pulso;
-      glowOp = 0.55 * pulso;
-    }
+    const frac = fraccionPintada(i, c);
+    // Borde revelado en x local; palabra completa = sin recorte (999)
+    p.planoLocal.constant = frac >= 1 ? 999 : -0.502 + frac * 1.002;
+    p.planoMundo.copy(p.planoLocal).applyMatrix4(mw);
+
+    let glowOp = 0;
     let wx = 1, wy = 1, rz = 0;
-    if (c >= 2.8) {
+    if (c >= 4.0) {
       wx = 1 + Math.sin(t * 2.3 + i * 1.3) * 0.015;
       wy = 1 + Math.cos(t * 2.3 + i * 1.3) * 0.015;
       rz = Math.sin(t * 1.5 + i) * 0.006;
@@ -221,30 +470,43 @@ function actualizarRompe(v, t, dt) {
       if (c > 7.4) aura *= 1 - suave((c - 7.4) / 0.6);
       glowOp = aura;
     }
-    // Anti-jitter: pops, respiracion y ruptura se suavizan hacia su objetivo
+    // Anti-jitter: respiracion y ondulacion se suavizan hacia su objetivo
     const kPal = 1 - Math.exp(-dt * 10);
-    p.smX += (pop * wx - p.smX) * kPal;
-    p.smY += (pop * wy - p.smY) * kPal;
+    p.smX += (wx - p.smX) * kPal;
+    p.smY += (wy - p.smY) * kPal;
     p.smRz += (rz - p.smRz) * kPal;
     p.mesh.scale.set(p.smX, p.smY, 1);
     p.mesh.rotation.z = p.smRz;
     p.glow.scale.set(p.smX, p.smY, 1);
     p.glow.material.opacity = glowOp;
+
+    // Brillo de pintura fresca: barre la palabra justo al terminarla (0.4 s)
+    const finPintura = PINTA_INI[i] + PINTA_DUR;
+    if (c >= finPintura && c < finPintura + 0.4) {
+      const q = (c - finPintura) / 0.4;
+      p.brillo.position.x = -0.7 + q * 1.4;
+      p.brillo.material.opacity = 0.25 * Math.sin(q * Math.PI);
+    } else {
+      p.brillo.material.opacity = 0;
+    }
   });
 
-  // Marco: opacidad por fase (en libertad queda tenue: es "la marca")
+  actualizarBrocha(v, c, dt);
+
+  // Marco: opacidad por fase (entra al final del pintado; en libertad
+  // queda tenue: es "la marca")
   let op;
-  if (c < 0.5) op = c / 0.5;
-  else if (c < 1.4) op = 1;
-  else if (c < 2.2) op = 0.92 + 0.08 * Math.sin(c * 6);
-  else if (c < 2.8) op = 1;
+  if (c < 1.9) op = 0;
+  else if (c < 2.7) op = clamp01((c - 1.9) / 0.8);
+  else if (c < 3.4) op = 0.92 + 0.08 * Math.sin(c * 6);
+  else if (c < 4.0) op = 1;
   else if (c < 7.4) op = 0.35;
   else op = 0.35 * (1 - (c - 7.4) / 0.6);
   v.matMarco.opacity = op;
 
   // Marco: temblor bajo presion
-  if (c >= 1.4 && c < 2.2) {
-    const p = (c - 1.4) / 0.8;
+  if (c >= 2.7 && c < 3.4) {
+    const p = (c - 2.7) / 0.7;
     const amp = 0.004 + p * 0.010;
     v.marcoGrupo.position.set(Math.sin(c * 47.3) * amp, Math.cos(c * 39.7) * amp, 0);
   } else {
@@ -254,25 +516,25 @@ function actualizarRompe(v, t, dt) {
   // Barras: salen volando girando en la ruptura y en libertad se vuelven
   // "satelites de luz": fragmentos cortos que orbitan el centro del diseno.
   // Al cierre del ciclo regresan volando a su sitio y recuperan su tamano.
-  const vuelo = c >= 2.2 ? easeOutCubic(clamp01((c - 2.2) / 0.6)) : 0;
+  const vuelo = c >= 3.4 ? easeOutCubic(clamp01((c - 3.4) / 0.6)) : 0;
   for (const b of v.barras) {
     const fx = b.homeX + b.dx * 0.22 * vuelo; // posicion al terminar el vuelo
     const fy = b.homeY + b.dy * 0.22 * vuelo;
     let x = fx, y = fy, rot = b.spin * vuelo, escL = 1;
-    if (c >= 2.8) {
-      const to = c - 2.8; // tiempo dentro de la fase de libertad
+    if (c >= 4.0) {
+      const to = c - 4.0; // tiempo dentro de la fase de libertad
       // Orbita en espiral: el radio se cierra ~15% a lo largo de la
       // libertad y regresa a su valor inicial antes del rearme.
       let fEsp;
-      if (c < 7.4) fEsp = 1 - 0.15 * suave(to / 4.6);
+      if (c < 7.4) fEsp = 1 - 0.15 * suave(to / 3.4);
       else fEsp = 0.85 + 0.15 * suave((c - 7.4) / 0.6);
       const ang = b.fase + b.orbDir * b.orbW * to;
       const ox = Math.cos(ang) * b.orbRx * fEsp;
       const oy = Math.sin(ang) * b.orbRy * fEsp;
       rot = b.spin + b.rotV * to; // giro propio suave del fragmento
-      if (c < 3.2) {
+      if (c < 4.4) {
         // Entrada a la orbita en ~0.4 s desde el fin del vuelo, sin saltos
-        const p = suave((c - 2.8) / 0.4);
+        const p = suave((c - 4.0) / 0.4);
         x = fx + (ox - fx) * p;
         y = fy + (oy - fy) * p;
         escL = 1 + (0.35 - 1) * p;
@@ -294,7 +556,7 @@ function actualizarRompe(v, t, dt) {
   }
 
   // Particulas que escapan por las uniones entre palabras bajo presion
-  if (c >= 1.4 && c < 2.2) {
+  if (c >= 2.7 && c < 3.4) {
     v.emisAcum += dt * 14;
     while (v.emisAcum >= 1) {
       v.emisAcum -= 1;
@@ -307,7 +569,7 @@ function actualizarRompe(v, t, dt) {
   }
 
   // Estallido de particulas al romperse el limite (una vez por ciclo)
-  if (c >= 2.2 && !v.burst) {
+  if (c >= 3.4 && !v.burst) {
     v.burst = true;
     for (let i = 0; i < 50; i++) {
       const x = (Math.random() - 0.5) * 1.1;
@@ -321,6 +583,7 @@ function actualizarRompe(v, t, dt) {
 
   actualizarParticulas(v.particulas, dt);
 }
+
 
 // ---------- Diseno sin palabras: fallback con la animacion gelatina ----------
 function crearGelatina(anchor, d, loader) {
@@ -371,6 +634,7 @@ btn.addEventListener('click', async () => {
       maxTrack: 1
     });
     const { renderer, scene, camera } = mindarThree;
+    renderer.localClippingEnabled = true; // recorte para el pintado con brocha
     const loader = new THREE.TextureLoader();
     const vivos = [];
 
