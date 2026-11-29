@@ -1238,7 +1238,7 @@ btn.addEventListener('click', async () => {
               const puedeCompartir = !!(navigator.canShare && navigator.canShare({ files: [archivo] }));
               btnCompartir.style.display = puedeCompartir ? 'block' : 'none';
               btnCompartir.onclick = () => {
-                navigator.share({ files: [archivo], title: 'Osmar AR', text: 'Mi playera cobró vida — Osmar AR' }).catch(() => {});
+                navigator.share({ files: [archivo], title: 'Osmar AR', text: 'Mi playera cobró vida — @osmar89mx' }).catch(() => {});
               };
               panelVideo.style.display = 'flex';
             } catch (e) { /* sin panel si algo falla al cerrar el video */ }
