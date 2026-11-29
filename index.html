@@ -197,7 +197,7 @@ function crearTexturaFrenteHumedo() {
 
 // Mascara de bordes suaves para el plano del video pregrabado: opaco en
 // el centro y fundido a transparente hacia las orillas con caida de
-// superelipse (esquinas redondeadas) en el ~12% exterior de cada lado.
+// superelipse (esquinas redondeadas) en el ~5% exterior de cada lado.
 // three usa el canal VERDE del alphaMap como alfa, y se multiplica con
 // el opacity del material (el fundido de aparicion sigue funcionando).
 // El diseno del video vive en su zona central segura, asi que solo el
@@ -211,7 +211,7 @@ function crearMascaraBordes() {
   const img = ctx.createImageData(w, h);
   const datos = img.data;
   const EXP = 4;        // exponente de la superelipse (esquinas redondeadas)
-  const INICIO = 0.88;  // el fundido arranca al 88% del radio (~12% exterior)
+  const INICIO = 0.95;  // el fundido arranca al 95% del radio (~5% exterior)
   for (let y = 0; y < h; y++) {
     const v = (y / (h - 1)) * 2 - 1;
     for (let x = 0; x < w; x++) {
