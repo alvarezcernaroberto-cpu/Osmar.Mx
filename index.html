@@ -82,7 +82,6 @@ const btnCompartir = document.getElementById('btnCompartir');
 const btnCerrarPanel = document.getElementById('btnCerrarPanel');
 
 const VERDE = 0x39ff14;
-const DUR_CICLO = 8; // segundos por vuelta de "Rompe el limite, deja la marca"
 
 function clamp01(x) { return x < 0 ? 0 : (x > 1 ? 1 : x); }
 function easeOutCubic(p) { return 1 - Math.pow(1 - p, 3); }
@@ -152,64 +151,18 @@ function limpiarParticulas(P) {
 }
 
 // ---------- Diseno con palabras: "Rompe el limite, deja la marca" ----------
-// Entrada: una brocha pinta las letras sobre un parche de tela que tapa el
-// estampado real de la playera; el revelado es por recorte (clipping),
-// no por opacidad.
+// Entrada: una brocha ACTIVA las letras sobre el estampado real de la
+// playera, que queda visible todo el tiempo (sin parche que lo tape);
+// el overlay se revela por recorte (clipping), no por opacidad, y se lee
+// como pintura fresca sobre el estampado. Se pinta una sola vez y el
+// diseno queda vivo: las letras completas son el estado dominante.
 
-// Ventanas de pintado de cada palabra (PUSH, YOUR, LIMITS) dentro del ciclo
+// Ventanas de pintado de cada palabra (PUSH, YOUR, LIMITS)
 const PINTA_INI = [0.30, 1.05, 1.80];
 const PINTA_DUR = 0.65;
 
 function fraccionPintada(i, c) {
   return clamp01((c - PINTA_INI[i]) / PINTA_DUR);
-}
-
-// Textura del parche de tela: color hueso de la playera (#f4f1ea) con grano
-// sutil y bordes desvanecidos para fundirse con la tela, no una calcomania
-// dura. La opacidad llega a 1 antes del borde de las letras, asi que el
-// estampado real queda totalmente cubierto.
-function crearTexturaParche() {
-  const N = 256;
-  const cv = document.createElement('canvas');
-  cv.width = N; cv.height = N;
-  const ctx = cv.getContext('2d');
-  const img = ctx.createImageData(N, N);
-  const pluma = 0.075; // fraccion de cada lado donde la opacidad cae a 0
-  for (let y = 0; y < N; y++) {
-    for (let x = 0; x < N; x++) {
-      const fx = Math.min(x, N - 1 - x) / (N * pluma);
-      const fy = Math.min(y, N - 1 - y) / (N * pluma);
-      const a = suave(fx) * suave(fy);
-      const ruido = (Math.random() - 0.5) * 7; // grano sutil de tela
-      const k = (y * N + x) * 4;
-      img.data[k] = 244 + ruido;
-      img.data[k + 1] = 241 + ruido;
-      img.data[k + 2] = 234 + ruido;
-      img.data[k + 3] = Math.round(255 * a);
-    }
-  }
-  ctx.putImageData(img, 0, 0);
-  const tex = new THREE.CanvasTexture(cv);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  return tex;
-}
-
-// El parche cubre las tres palabras con margen (~9% por lado); va pegado al
-// target (z 0.001), debajo de las letras pintadas, la brocha y el marco.
-function crearParche(d) {
-  let arriba = -Infinity, abajo = Infinity;
-  for (const p of d.palabras) {
-    arriba = Math.max(arriba, p.y + p.h / 2);
-    abajo = Math.min(abajo, p.y - p.h / 2);
-  }
-  const margenX = 0.09;
-  const margenY = (arriba - abajo) * 0.09;
-  const mesh = new THREE.Mesh(
-    new THREE.PlaneGeometry(1 + margenX * 2, (arriba - abajo) + margenY * 2),
-    new THREE.MeshBasicMaterial({ map: crearTexturaParche(), transparent: true, depthWrite: false })
-  );
-  mesh.position.set(0, (arriba + abajo) / 2, 0.001);
-  return mesh;
 }
 
 // Banda de brillo para el barrido de "pintura fresca" al terminar una palabra
@@ -315,10 +268,8 @@ function crearRompeLimites(anchor, d, loader) {
   const grupoLetras = new THREE.Group();
   anchor.group.add(grupoLetras);
 
-  // Parche de tela sobre el estampado real: visible todo el ciclo
-  const parche = crearParche(d);
-  anchor.group.add(parche);
-
+  // Sin parche: el estampado real queda visible siempre y el overlay
+  // pintado se revela SOBRE el, como pintura fresca.
   const texBrillo = crearTexturaBrillo();
   const palabras = d.palabras.map((p) => {
     const tex = loader.load(p.src);
@@ -379,14 +330,46 @@ function crearRompeLimites(anchor, d, loader) {
   anchor.group.add(gotitas.points);
 
   return {
-    tipo: 'rompe', d, found: false, foundAt: 0, ciclo: -1, burst: false, emisAcum: 0, smGrupo: 1,
+    tipo: 'rompe', d, found: false, foundAt: 0, iniciado: false, ultimaVez: 0, tAcumulado: 0,
+    burst: false, emisAcum: 0, smGrupo: 1,
     anchorGrupo: anchor.group, grupoLetras, palabras, marcoGrupo, matMarco, barras, particulas,
-    parche, brocha, gotitas, gotAcum: 0
+    brocha, gotitas, gotAcum: 0
   };
 }
 
+// Al perderse el target NO se reinicia la linea de tiempo: se anota el
+// instante de la perdida y el avance acumulado (topado al inicio de la
+// fase viva, 4.0 s) para poder reanudar si fue solo un parpadeo del
+// tracking sobre la tela. La limpieza es ligera: brocha oculta y
+// particulas/gotitas fuera, sin tocar el recorte de las palabras.
+function registrarPerdidaRompe(v) {
+  v.ultimaVez = performance.now();
+  if (v.iniciado) {
+    const trans = (performance.now() - v.foundAt) / 1000;
+    v.tAcumulado = Math.min(4.0, Math.max(0, trans));
+  }
+  v.brocha.grupo.visible = false;
+  for (const m of v.brocha.mats) m.opacity = 0;
+  limpiarGotitas(v.gotitas);
+  limpiarParticulas(v.particulas);
+}
+
+// Se llama al detectar el target. Si la ausencia fue breve (<= 4 s) y el
+// diseno ya habia arrancado, REANUDA donde iba en vez de repintar desde
+// cero: solo se restaura foundAt y no se toca el recorte de las palabras.
+// Si es la primera vez o la ausencia fue larga, reinicio completo.
+// El propio rompe administra su foundAt (el handler generico no lo pisa).
 function reiniciarRompe(v) {
-  v.ciclo = -1; v.burst = false; v.emisAcum = 0; v.smGrupo = 1; v.gotAcum = 0;
+  const ahora = performance.now();
+  const ausencia = v.ultimaVez ? (ahora - v.ultimaVez) / 1000 : 999;
+  if (v.iniciado && ausencia <= 4) {
+    v.foundAt = ahora - v.tAcumulado * 1000;
+    return;
+  }
+  v.iniciado = true;
+  v.foundAt = ahora;
+  v.tAcumulado = 0;
+  v.burst = false; v.emisAcum = 0; v.smGrupo = 1; v.gotAcum = 0;
   v.grupoLetras.scale.set(1, 1, 1);
   for (const p of v.palabras) {
     p.mesh.scale.set(1, 1, 1); p.mesh.rotation.z = 0;
@@ -465,14 +448,12 @@ function actualizarBrocha(v, c, dt) {
   }
 }
 
-// Linea de tiempo en bucle de 8 s desde la deteccion:
+// Linea de tiempo desde la deteccion, SIN bucle: se pinta una vez y el
+// diseno queda vivo indefinidamente (las letras completas dominan):
 //   0.0-2.7  la brocha pinta (el marco entra 1.9-2.7)
-//   2.7-3.4  presion     3.4-4.0  ruptura     4.0-8.0  libertad
+//   2.7-3.4  presion     3.4-4.0  ruptura     4.0-...  vivo
 function actualizarRompe(v, t, dt) {
-  const trans = (performance.now() - v.foundAt) / 1000;
-  const cicloIdx = Math.floor(trans / DUR_CICLO);
-  const c = trans % DUR_CICLO;
-  if (cicloIdx !== v.ciclo) { v.ciclo = cicloIdx; v.burst = false; }
+  const c = (performance.now() - v.foundAt) / 1000;
 
   // Escala del grupo de letras segun la fase
   let s;
@@ -483,9 +464,10 @@ function actualizarRompe(v, t, dt) {
   } else if (c < 4.0) {
     s = 1.05 + 0.08 * easeOutBack((c - 3.4) / 0.6); // estalla a 1.13 con rebote
   } else {
-    s = 1.07 + 0.06 * Math.exp(-(c - 4.0) * 2.5) + Math.sin(t * 1.7) * 0.01; // libre, respirando
+    // Vivo: el asentamiento exponencial decae y queda la respiracion
+    // sobre el valor vivo (1.07) para siempre, sin rearme.
+    s = 1.07 + 0.06 * Math.exp(-(c - 4.0) * 2.5) + Math.sin(t * 1.7) * 0.01;
   }
-  if (c > 7.4) s += (1 - s) * ((c - 7.4) / 0.6); // regreso suave para rearme del ciclo
   // Anti-jitter: la escala animada propia se acerca a su objetivo con un
   // suavizado exponencial (la pose del anchor la sigue poniendo MindAR).
   v.smGrupo += (s - v.smGrupo) * (1 - Math.exp(-dt * 10));
@@ -508,11 +490,9 @@ function actualizarRompe(v, t, dt) {
       wx = 1 + Math.sin(t * 2.3 + i * 1.3) * 0.015;
       wy = 1 + Math.cos(t * 2.3 + i * 1.3) * 0.015;
       rz = Math.sin(t * 1.5 + i) * 0.006;
-      // Aura final: pulso lento y sutil del resplandor durante la
-      // libertad, que se apaga al cierre para enlazar con el rearme.
-      let aura = 0.175 + 0.075 * Math.sin(t * (2 * Math.PI / 2.4));
-      if (c > 7.4) aura *= 1 - suave((c - 7.4) / 0.6);
-      glowOp = aura;
+      // Aura viva: pulso lento y sutil del resplandor que continua
+      // indefinidamente mientras el diseno siga detectado.
+      glowOp = 0.175 + 0.075 * Math.sin(t * (2 * Math.PI / 2.4));
     }
     // Anti-jitter: respiracion y ondulacion se suavizan hacia su objetivo
     const kPal = 1 - Math.exp(-dt * 10);
@@ -524,12 +504,24 @@ function actualizarRompe(v, t, dt) {
     p.glow.scale.set(p.smX, p.smY, 1);
     p.glow.material.opacity = glowOp;
 
-    // Brillo de pintura fresca: barre la palabra justo al terminarla (0.4 s)
+    // Brillo de pintura fresca: barre la palabra justo al terminarla
+    // (0.4 s, intenso) y despues queda un brillo humedo persistente:
+    // una banda tenue (opacidad ~0.10) que barre cada ~3.2 s, desfasada
+    // por palabra, mientras el diseno siga vivo.
     const finPintura = PINTA_INI[i] + PINTA_DUR;
     if (c >= finPintura && c < finPintura + 0.4) {
       const q = (c - finPintura) / 0.4;
       p.brillo.position.x = -0.7 + q * 1.4;
       p.brillo.material.opacity = 0.25 * Math.sin(q * Math.PI);
+    } else if (frac >= 1) {
+      const fase = (c - finPintura + i * 0.7) % 3.2;
+      if (fase < 0.9) {
+        const q = fase / 0.9;
+        p.brillo.position.x = -0.7 + q * 1.4;
+        p.brillo.material.opacity = 0.10 * Math.sin(q * Math.PI);
+      } else {
+        p.brillo.material.opacity = 0;
+      }
     } else {
       p.brillo.material.opacity = 0;
     }
@@ -537,15 +529,14 @@ function actualizarRompe(v, t, dt) {
 
   actualizarBrocha(v, c, dt);
 
-  // Marco: opacidad por fase (entra al final del pintado; en libertad
-  // queda tenue: es "la marca")
+  // Marco: opacidad por fase (entra al final del pintado; ya vivo queda
+  // tenue para siempre: es "la marca")
   let op;
   if (c < 1.9) op = 0;
   else if (c < 2.7) op = clamp01((c - 1.9) / 0.8);
   else if (c < 3.4) op = 0.92 + 0.08 * Math.sin(c * 6);
   else if (c < 4.0) op = 1;
-  else if (c < 7.4) op = 0.35;
-  else op = 0.35 * (1 - (c - 7.4) / 0.6);
+  else op = 0.35;
   v.matMarco.opacity = op;
 
   // Marco: temblor bajo presion
@@ -557,21 +548,18 @@ function actualizarRompe(v, t, dt) {
     v.marcoGrupo.position.set(0, 0, 0);
   }
 
-  // Barras: salen volando girando en la ruptura y en libertad se vuelven
-  // "satelites de luz": fragmentos cortos que orbitan el centro del diseno.
-  // Al cierre del ciclo regresan volando a su sitio y recuperan su tamano.
+  // Barras: salen volando girando en la ruptura y se vuelven "satelites
+  // de luz": fragmentos cortos que orbitan el centro del diseno para
+  // siempre (no regresan al marco: no hay rearme).
   const vuelo = c >= 3.4 ? easeOutCubic(clamp01((c - 3.4) / 0.6)) : 0;
   for (const b of v.barras) {
     const fx = b.homeX + b.dx * 0.22 * vuelo; // posicion al terminar el vuelo
     const fy = b.homeY + b.dy * 0.22 * vuelo;
     let x = fx, y = fy, rot = b.spin * vuelo, escL = 1;
     if (c >= 4.0) {
-      const to = c - 4.0; // tiempo dentro de la fase de libertad
-      // Orbita en espiral: el radio se cierra ~15% a lo largo de la
-      // libertad y regresa a su valor inicial antes del rearme.
-      let fEsp;
-      if (c < 7.4) fEsp = 1 - 0.15 * suave(to / 3.4);
-      else fEsp = 0.85 + 0.15 * suave((c - 7.4) / 0.6);
+      const to = c - 4.0; // tiempo dentro de la fase viva
+      // Orbita en espiral: el radio se cierra ~15% y se queda en 0.85
+      const fEsp = 1 - 0.15 * suave(Math.min(1, to / 3.4));
       const ang = b.fase + b.orbDir * b.orbW * to;
       const ox = Math.cos(ang) * b.orbRx * fEsp;
       const oy = Math.sin(ang) * b.orbRy * fEsp;
@@ -582,15 +570,8 @@ function actualizarRompe(v, t, dt) {
         x = fx + (ox - fx) * p;
         y = fy + (oy - fy) * p;
         escL = 1 + (0.35 - 1) * p;
-      } else if (c < 7.4) {
-        x = ox; y = oy; escL = 0.35;
       } else {
-        // Regreso al marco: vuela a su posicion y recupera tamano y rotacion
-        const r = suave((c - 7.4) / 0.6);
-        x = ox + (b.homeX - ox) * r;
-        y = oy + (b.homeY - oy) * r;
-        escL = 0.35 + (1 - 0.35) * r;
-        rot *= (1 - r);
+        x = ox; y = oy; escL = 0.35;
       }
     }
     b.mesh.position.set(x, y, 0.004);
@@ -612,7 +593,8 @@ function actualizarRompe(v, t, dt) {
     }
   }
 
-  // Estallido de particulas al romperse el limite (una vez por ciclo)
+  // Estallido de particulas al romperse el limite (una sola vez por
+  // activacion; solo un reinicio completo lo vuelve a armar)
   if (c >= 3.4 && !v.burst) {
     v.burst = true;
     for (let i = 0; i < 50; i++) {
@@ -1167,13 +1149,16 @@ btn.addEventListener('click', async () => {
         if (item.tipo === 'moto') reiniciarMoto(item);
         if (item.tipo === 'angel') reiniciarAngel(item);
         item.found = true;
-        item.foundAt = performance.now();
+        // El rompe administra su propio foundAt (reanuda tras parpadeos)
+        if (item.tipo !== 'rompe') item.foundAt = performance.now();
         document.body.classList.add('found');
         estado.textContent = '¡' + d.nombre + ' cobró vida!';
       };
       anchor.onTargetLost = () => {
         item.found = false;
-        if (item.tipo === 'rompe') reiniciarRompe(item);
+        // El rompe no se reinicia al perderse: registra la perdida para
+        // reanudar si el target vuelve en <= 4 s
+        if (item.tipo === 'rompe') registrarPerdidaRompe(item);
         if (item.tipo === 'moto') reiniciarMoto(item);
         if (item.tipo === 'angel') reiniciarAngel(item);
         document.body.classList.remove('found');
