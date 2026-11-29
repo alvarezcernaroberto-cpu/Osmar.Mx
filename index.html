@@ -179,6 +179,22 @@ function crearTexturaBrillo() {
   return new THREE.CanvasTexture(cv);
 }
 
+// Gradiente suave para el "frente humedo": banda oscura que viaja pegada
+// al borde del recorte mientras la brocha pinta y disimula la linea dura
+// del clipping como si fuera el frente de pintura fresca.
+function crearTexturaFrenteHumedo() {
+  const cv = document.createElement('canvas');
+  cv.width = 128; cv.height = 16;
+  const ctx = cv.getContext('2d');
+  const g = ctx.createLinearGradient(0, 0, 128, 0);
+  g.addColorStop(0, 'rgba(255,255,255,0)');
+  g.addColorStop(0.5, 'rgba(255,255,255,0.85)');
+  g.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 128, 16);
+  return new THREE.CanvasTexture(cv);
+}
+
 // ---------- La brocha que pinta las letras ----------
 // Brocha plana construida con formas: cerdas trapezoidales con la punta
 // cargada de pintura negra, virola metalica y mango de madera redondeado.
@@ -271,6 +287,7 @@ function crearRompeLimites(anchor, d, loader) {
   // Sin parche: el estampado real queda visible siempre y el overlay
   // pintado se revela SOBRE el, como pintura fresca.
   const texBrillo = crearTexturaBrillo();
+  const texHumedo = crearTexturaFrenteHumedo();
   const palabras = d.palabras.map((p) => {
     const tex = loader.load(p.src);
     tex.colorSpace = THREE.SRGBColorSpace;
@@ -295,8 +312,17 @@ function crearRompeLimites(anchor, d, loader) {
       new THREE.MeshBasicMaterial({ map: texBrillo, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false })
     );
     brillo.position.set(0, p.y, 0.009);
-    grupoLetras.add(glow); grupoLetras.add(mesh); grupoLetras.add(brillo);
-    return { mesh, glow, brillo, planoLocal, planoMundo, y: p.y, h: p.h, smX: 1, smY: 1, smRz: 0 };
+    // Frente humedo: banda oscura de gradiente suave que se pega al
+    // borde revelado mientras la palabra se esta pintando (z entre la
+    // letra y el brillo) y enmascara la linea dura del recorte.
+    const humedo = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.10, p.h),
+      new THREE.MeshBasicMaterial({ map: texHumedo, color: 0x000000, transparent: true, opacity: 0, depthWrite: false })
+    );
+    humedo.position.set(-0.5, p.y, 0.008);
+    humedo.visible = false;
+    grupoLetras.add(glow); grupoLetras.add(mesh); grupoLetras.add(brillo); grupoLetras.add(humedo);
+    return { mesh, glow, brillo, humedo, planoLocal, planoMundo, y: p.y, h: p.h, smX: 1, smY: 1, smRz: 0 };
   });
 
   // El marco de luz es "el limite": 4 barras en un rectangulo apenas
@@ -331,7 +357,7 @@ function crearRompeLimites(anchor, d, loader) {
 
   return {
     tipo: 'rompe', d, found: false, foundAt: 0, iniciado: false, ultimaVez: 0, tAcumulado: 0,
-    burst: false, emisAcum: 0, smGrupo: 1,
+    aparicion: 0, burst: false, emisAcum: 0, smGrupo: 1,
     anchorGrupo: anchor.group, grupoLetras, palabras, marcoGrupo, matMarco, barras, particulas,
     brocha, gotitas, gotAcum: 0
   };
@@ -360,6 +386,9 @@ function registrarPerdidaRompe(v) {
 // Si es la primera vez o la ausencia fue larga, reinicio completo.
 // El propio rompe administra su foundAt (el handler generico no lo pisa).
 function reiniciarRompe(v) {
+  // Toda (re)deteccion entra con fundido: la aparicion vuelve a 0 y
+  // actualizarRompe la sube suave hasta 1 (reanude o reinicie).
+  v.aparicion = 0;
   const ahora = performance.now();
   const ausencia = v.ultimaVez ? (ahora - v.ultimaVez) / 1000 : 999;
   if (v.iniciado && ausencia <= 4) {
@@ -375,10 +404,13 @@ function reiniciarRompe(v) {
     p.mesh.scale.set(1, 1, 1); p.mesh.rotation.z = 0;
     p.glow.scale.set(1, 1, 1); p.glow.material.opacity = 0;
     p.brillo.material.opacity = 0;
+    p.humedo.material.opacity = 0; p.humedo.visible = false;
     p.smX = 1; p.smY = 1; p.smRz = 0;
-    // Letras ocultas otra vez: el recorte queda en el borde izquierdo
+    // Letras ocultas otra vez: el recorte queda en el borde izquierdo.
+    // El plano se transforma con la matriz del grupo suavizado, que es
+    // donde ahora viven las letras (ver grupoSuav en el arranque).
     p.planoLocal.constant = -0.502;
-    p.planoMundo.copy(p.planoLocal).applyMatrix4(v.anchorGrupo.matrixWorld);
+    p.planoMundo.copy(p.planoLocal).applyMatrix4((v.grupoSuav || v.anchorGrupo).matrixWorld);
   }
   v.brocha.grupo.visible = false;
   for (const m of v.brocha.mats) m.opacity = 0;
@@ -436,7 +468,8 @@ function actualizarBrocha(v, c, dt) {
   // Inclinacion base de -30° con balanceo de ±6° mientras pinta
   const balanceo = pintando >= 0 ? Math.sin(c * 18) * 0.105 : 0;
   g.rotation.z = -0.52 + balanceo;
-  for (const m of v.brocha.mats) m.opacity = op;
+  // La brocha tambien entra con el fundido de (re)deteccion
+  for (const m of v.brocha.mats) m.opacity = op * v.aparicion;
 
   // Gotitas de pintura fresca que salpican de la punta al pintar
   if (pintando >= 0) {
@@ -454,6 +487,12 @@ function actualizarBrocha(v, c, dt) {
 //   2.7-3.4  presion     3.4-4.0  ruptura     4.0-...  vivo
 function actualizarRompe(v, t, dt) {
   const c = (performance.now() - v.foundAt) / 1000;
+
+  // Fundido de (re)aparicion: sube suave hacia 1 (constante ~0.25 s) y
+  // multiplica letras, aura, marco y brocha para que nada entre de golpe
+  // cuando el tracking recupera el diseno.
+  v.aparicion += (1 - v.aparicion) * (1 - Math.exp(-dt / 0.08));
+  if (v.aparicion > 0.999) v.aparicion = 1;
 
   // Escala del grupo de letras segun la fase
   let s;
@@ -473,7 +512,9 @@ function actualizarRompe(v, t, dt) {
   v.smGrupo += (s - v.smGrupo) * (1 - Math.exp(-dt * 10));
   v.grupoLetras.scale.set(v.smGrupo, v.smGrupo, 1);
 
-  const mw = v.anchorGrupo.matrixWorld;
+  // Las letras viven bajo el grupo suavizado: el plano de recorte se
+  // transforma con SU matriz mundial para quedar consistente con ellas.
+  const mw = (v.grupoSuav || v.anchorGrupo).matrixWorld;
 
   // Palabras: la brocha las pinta (recorte); ya pintadas, en libertad
   // ondulan y respiran con su aura. Sin encendidos en secuencia: la
@@ -501,8 +542,9 @@ function actualizarRompe(v, t, dt) {
     p.smRz += (rz - p.smRz) * kPal;
     p.mesh.scale.set(p.smX, p.smY, 1);
     p.mesh.rotation.z = p.smRz;
+    p.mesh.material.opacity = v.aparicion;
     p.glow.scale.set(p.smX, p.smY, 1);
-    p.glow.material.opacity = glowOp;
+    p.glow.material.opacity = glowOp * v.aparicion;
 
     // Brillo de pintura fresca: barre la palabra justo al terminarla
     // (0.4 s, intenso) y despues queda un brillo humedo persistente:
@@ -525,6 +567,19 @@ function actualizarRompe(v, t, dt) {
     } else {
       p.brillo.material.opacity = 0;
     }
+
+    // Frente humedo: la banda oscura viaja pegada al borde revelado
+    // SOLO mientras la palabra se esta pintando (0 < frac < 1) y se
+    // desvanece en ambos extremos de la palabra (seno de la fraccion),
+    // enmascarando la linea dura del recorte.
+    if (frac > 0 && frac < 1) {
+      p.humedo.visible = true;
+      p.humedo.position.x = -0.5 + frac;
+      p.humedo.material.opacity = 0.32 * Math.sin(Math.PI * frac);
+    } else {
+      p.humedo.visible = false;
+      p.humedo.material.opacity = 0;
+    }
   });
 
   actualizarBrocha(v, c, dt);
@@ -537,7 +592,7 @@ function actualizarRompe(v, t, dt) {
   else if (c < 3.4) op = 0.92 + 0.08 * Math.sin(c * 6);
   else if (c < 4.0) op = 1;
   else op = 0.35;
-  v.matMarco.opacity = op;
+  v.matMarco.opacity = op * v.aparicion;
 
   // Marco: temblor bajo presion
   if (c >= 2.7 && c < 3.4) {
@@ -1144,6 +1199,17 @@ btn.addEventListener('click', async () => {
       else if (d.animacion === 'moto') item = crearMoto(anchor, d, loader);
       else if (d.animacion === 'angel') item = crearAngel(anchor, d, loader);
       else item = crearGelatina(anchor, d, loader);
+      // Grupo de suavizado de pose: todo el contenido del diseno pasa a
+      // vivir bajo `suav` para que el bucle pueda amortiguar el jitter
+      // del tracking sin tocar la pose que MindAR escribe en el anchor.
+      const suav = new THREE.Group();
+      while (anchor.group.children.length) suav.add(anchor.group.children[0]);
+      anchor.group.add(suav);
+      item.grupoSuav = suav;
+      item.grupoAncla = anchor.group;
+      item.poseInit = false;
+      item.posePos = new THREE.Vector3();
+      item.poseQuat = new THREE.Quaternion();
       anchor.onTargetFound = () => {
         if (item.tipo === 'rompe') reiniciarRompe(item);
         if (item.tipo === 'moto') reiniciarMoto(item);
@@ -1156,6 +1222,7 @@ btn.addEventListener('click', async () => {
       };
       anchor.onTargetLost = () => {
         item.found = false;
+        item.poseInit = false; // la pose suavizada se re-ancla al volver
         // El rompe no se reinicia al perderse: registra la perdida para
         // reanudar si el target vuelve en <= 4 s
         if (item.tipo === 'rompe') registrarPerdidaRompe(item);
@@ -1242,6 +1309,8 @@ btn.addEventListener('click', async () => {
 
     const clock = new THREE.Clock();
     let prevT = 0;
+    const _qInv = new THREE.Quaternion(); // temporales reutilizables
+    const _vDelta = new THREE.Vector3();  // (sin asignaciones por cuadro)
     renderer.setAnimationLoop(() => {
       const t = clock.getElapsedTime();
       const dt = Math.min(0.05, Math.max(0.001, t - prevT));
@@ -1251,6 +1320,28 @@ btn.addEventListener('click', async () => {
         else if (v.tipo === 'moto') actualizarMoto(v, t, dt);
         else if (v.tipo === 'angel') actualizarAngel(v, t, dt);
         else actualizarGelatina(v, t);
+      }
+      // Amortiguacion de pose (los tres disenos): el contenido bajo
+      // grupoSuav sigue una version suavizada de la pose del anchor, y
+      // al grupo se le aplica la compensacion inversa de la pose cruda,
+      // para que el diseno no vibre contra el estampado. Al (re)detectar
+      // se ancla de golpe (poseInit) y despues se suaviza cada cuadro.
+      for (const v of vivos) {
+        if (!v.grupoSuav || !v.found) continue;
+        const ag = v.grupoAncla;
+        if (!v.poseInit) {
+          v.posePos.copy(ag.position);
+          v.poseQuat.copy(ag.quaternion);
+          v.poseInit = true;
+        } else {
+          const kPose = 1 - Math.exp(-dt * 14);
+          v.posePos.lerp(ag.position, kPose);
+          v.poseQuat.slerp(ag.quaternion, kPose);
+        }
+        _qInv.copy(ag.quaternion).invert();
+        v.grupoSuav.quaternion.copy(_qInv).multiply(v.poseQuat);
+        _vDelta.subVectors(v.posePos, ag.position).applyQuaternion(_qInv);
+        v.grupoSuav.position.copy(_vDelta);
       }
       renderer.render(scene, camera);
       if (grab.activo) dibujarGrabacion();
